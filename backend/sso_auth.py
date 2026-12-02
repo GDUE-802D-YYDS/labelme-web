@@ -233,6 +233,22 @@ def _username_from(claims: Dict[str, Any]) -> str:
     raise SsoError("id_token 里没有可用的账号名字段")
 
 
+def _group_matches(candidate: Any, needle: str) -> bool:
+    """组名精确匹配，或按 "/" 分段后末段匹配（Casdoor 的 org/group 写法）。
+    Exact match, or match the last segment of an org-qualified group name.
+
+    之前用子串匹配，"NonAdmin" / "Helpdesk-Admin-Readonly" 这类组会误判成管理员；
+    现在只认 ``Admin`` 本身和 ``<org>/Admin``。
+    """
+    want = str(needle or "").strip().lower()
+    cand = str(candidate or "").strip().lower()
+    if not want or not cand:
+        return False
+    if cand == want:
+        return True
+    return cand.rsplit("/", 1)[-1] == want
+
+
 def _is_admin(claims: Dict[str, Any], username: str) -> bool:
     group = _cfg(ADMIN_GROUP_KEY, ADMIN_GROUP_ENV)
     if not group:
@@ -253,8 +269,7 @@ def _is_admin(claims: Dict[str, Any], username: str) -> bool:
         groups = [groups]
     if not isinstance(groups, (list, tuple)):
         return False
-    needle = group.lower()
-    return any(needle == str(g).lower() or needle in str(g).lower() for g in groups)
+    return any(_group_matches(g, group) for g in groups)
 
 
 def finish(code: str, state: str) -> Tuple[SsoUser, Dict[str, Any]]:

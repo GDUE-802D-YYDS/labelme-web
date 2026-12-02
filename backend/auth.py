@@ -64,6 +64,16 @@ admin_router = APIRouter(prefix="/api/admin", tags=["admin"])
 _LOCK = threading.RLock()
 _FAILS: Dict[str, List[float]] = {}
 
+# 登录失败用假哈希补一次 bcrypt，避免“账号不存在”比“密码错”快得多而被枚举。
+# Burn one bcrypt comparison on missing accounts so response time cannot leak existence.
+_DUMMY_HASH = bcrypt.hashpw(b"labelme-web-dummy", bcrypt.gensalt(rounds=BCRYPT_ROUNDS)).decode("ascii")
+
+# 开放注册的宽松限流：同一出口 IP 5 分钟最多 30 次（校园 NAT 下整层楼共用一个 IP）。
+# Registration throttle is per egress IP, deliberately loose for campus NAT.
+REGISTER_WINDOW = 300
+REGISTER_LIMIT = 30
+_REGISTER_HITS: Dict[str, List[float]] = {}
+
 
 # ------------------------------------------------------------------ database
 def db_path() -> Path:
@@ -611,6 +621,22 @@ def clear_failures(request: Request, username: str) -> None:
         _FAILS.pop(_fail_key(request, username), None)
 
 
+def check_register_rate(request: Request) -> None:
+    """注册口按出口 IP 限速，防止脚本灌号把 users 表刷满。"""
+    ip = request.client.host if request.client else "-"
+    now = time.time()
+    with _LOCK:
+        stamps = [t for t in _REGISTER_HITS.get(ip, []) if now - t < REGISTER_WINDOW]
+        if len(stamps) >= REGISTER_LIMIT:
+            raise HTTPException(status_code=429, detail="注册请求过于频繁，请稍后再试")
+        stamps.append(now)
+        _REGISTER_HITS[ip] = stamps
+        if len(_REGISTER_HITS) > _FAIL_KEYS_MAX:
+            cutoff = now - REGISTER_WINDOW
+            for key in [k for k, v in _REGISTER_HITS.items() if not v or v[-1] < cutoff]:
+                _REGISTER_HITS.pop(key, None)
+
+
 # ------------------------------------------------------------------ auth api
 @router.get("/me")
 def me(request: Request) -> Dict[str, Any]:
@@ -622,6 +648,7 @@ def me(request: Request) -> Dict[str, Any]:
 
 @router.post("/register")
 def register(request: Request, payload: Dict[str, Any]) -> JSONResponse:
+    check_register_rate(request)
     username = validate_username(payload.get("username"))
     password = validate_password(payload.get("password"))
     if get_setting("allow_registration", "1") != "1" and count_users() > 0:
@@ -665,6 +692,9 @@ def login(request: Request, payload: Dict[str, Any]) -> JSONResponse:
 
     # 1) 本地密码优先（管理员应急入口，LDAP 挂了也能进）
     local_ok = row is not None and verify_password(password, row["password_hash"])
+    if row is None or not str(row["password_hash"] or "").startswith("$2"):
+        # 账号不存在、或影子账号没有本地密码：补一次假 bcrypt，抹平时序差异
+        verify_password(password, _DUMMY_HASH)
     if not local_ok:
         # 2) 本地不过就交给 LDAP（只有配了 LABELME_WEB_LDAP_URL 才生效）
         if not ldap_auth.enabled():

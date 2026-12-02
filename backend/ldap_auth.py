@@ -35,6 +35,9 @@ ADMIN_GROUP_ENV = "LABELME_WEB_LDAP_ADMIN_GROUP"
 STARTTLS_ENV = "LABELME_WEB_LDAP_STARTTLS"
 TIMEOUT_ENV = "LABELME_WEB_LDAP_TIMEOUT"
 LABEL_ENV = "LABELME_WEB_LDAP_LABEL"
+# ldaps 证书校验：默认开启；内网自签的 LDAP 用 LABELME_WEB_LDAP_TLS_VERIFY=0 显式关闭
+TLS_VERIFY_ENV = "LABELME_WEB_LDAP_TLS_VERIFY"
+CA_CERT_ENV = "LABELME_WEB_LDAP_CA_CERT"
 
 DEFAULT_TIMEOUT = 5.0
 SHADOW_HASH = "!ldap"  # 占位：不是合法 bcrypt，verify_password 永远返回 False
@@ -129,6 +132,21 @@ def _timeout() -> float:
         return DEFAULT_TIMEOUT
 
 
+def _tls():
+    """ldap3 默认不校验证书；这里改成默认 CERT_REQUIRED。
+    ldap3 does not verify TLS by default; require a valid cert unless disabled.
+    """
+    import ssl
+    from ldap3 import Tls
+
+    verify = _env(TLS_VERIFY_ENV, "1").lower() not in {"0", "false", "no", "off"}
+    kwargs: Dict[str, Any] = {"validate": ssl.CERT_REQUIRED if verify else ssl.CERT_NONE}
+    ca = _env(CA_CERT_ENV)
+    if ca:
+        kwargs["ca_certs_file"] = ca
+    return Tls(**kwargs)
+
+
 def _server():
     # 延迟导入：没开 LDAP 的部署甚至不需要装 ldap3
     from ldap3 import Server
@@ -136,7 +154,10 @@ def _server():
     url = _env(LDAP_URL_ENV)
     if not url:
         raise LdapUnavailable("未配置 LDAP 地址")
-    return Server(url, connect_timeout=_timeout(), get_info=None)
+    # ldaps 和在 389 上做 StartTLS 都要带 TLS 参数，否则 start_tls() 会直接失败
+    starttls = _env(STARTTLS_ENV).lower() in {"1", "true", "yes", "on"}
+    tls = _tls() if url.lower().startswith("ldaps://") or starttls else None
+    return Server(url, connect_timeout=_timeout(), get_info=None, tls=tls)
 
 
 def _connection(server, user: Optional[str] = None, password: Optional[str] = None):

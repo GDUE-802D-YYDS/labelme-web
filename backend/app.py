@@ -49,7 +49,14 @@ workspace.init(auth.DB_PATH)
 workspace.auto_migrate()
 workspace.rebuild_index()
 
-app = FastAPI(title="labelme-web", docs_url="/api/docs", openapi_url="/api/openapi.json")
+# API 文档默认关闭：生产环境里 /api/docs 会把整套接口结构暴露给任意登录用户。
+# 需要调试时用 LABELME_WEB_ENABLE_DOCS=1 临时打开。
+ENABLE_DOCS = os.environ.get("LABELME_WEB_ENABLE_DOCS", "").strip().lower() in {"1", "true", "yes", "on"}
+app = FastAPI(
+    title="labelme-web",
+    docs_url="/api/docs" if ENABLE_DOCS else None,
+    openapi_url="/api/openapi.json" if ENABLE_DOCS else None,
+)
 
 # 账号：所有 /api/* （除登录/注册/健康检查）都要求登录，页面层再做一次拦截
 app.middleware("http")(auth.auth_guard)
@@ -69,6 +76,8 @@ async def security_headers(request: Request, call_next):
     response.headers.setdefault("Referrer-Policy", "no-referrer")
     response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
     response.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
+    response.headers.setdefault("Cross-Origin-Resource-Policy", "same-origin")
+    response.headers.setdefault("X-Permitted-Cross-Domain-Policies", "none")
     response.headers.setdefault("X-Robots-Tag", "noindex, nofollow")
     response.headers.setdefault("Content-Security-Policy", CSP)
     proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
@@ -100,6 +109,37 @@ def safe_name(filename: str) -> str:
     if not name or len(name) > 200 or not NAME_RE.match(name):
         raise HTTPException(status_code=400, detail="bad file name: %r" % filename)
     return name
+
+
+# 扩展名只是用户想起的名字，不代表文件内容；落盘前按文件头再验一次。
+# An extension only says what the user wants to call it; check the magic bytes too.
+IMAGE_SIGNATURES = {
+    ".jpg": (b"\xff\xd8\xff",),
+    ".jpeg": (b"\xff\xd8\xff",),
+    ".png": (b"\x89PNG\r\n\x1a\n",),
+    ".gif": (b"GIF87a", b"GIF89a"),
+    ".bmp": (b"BM",),
+    ".tif": (b"II*\x00", b"MM\x00*"),
+    ".tiff": (b"II*\x00", b"MM\x00*"),
+    ".webp": (b"RIFF",),
+}
+
+
+def image_signature_ok(path: Path, suffix: str) -> bool:
+    """文件头必须和目标格式一致，挡住 .png 里塞 HTML/脚本这类伪装上传。
+    Reject payloads whose magic bytes do not match the declared image type.
+    """
+    signatures = IMAGE_SIGNATURES.get(suffix, ())
+    if not signatures:
+        return False
+    try:
+        with open(path, "rb") as handle:
+            head = handle.read(16)
+    except OSError:
+        return False
+    if suffix == ".webp":  # RIFF....WEBP
+        return head[:4] == b"RIFF" and head[8:12] == b"WEBP"
+    return any(head.startswith(sig) for sig in signatures)
 
 
 def unique_target(folder: Path, name: str) -> Path:
@@ -403,6 +443,8 @@ async def upload_images(session: str, request: Request, files: List[UploadFile] 
                     handle.write(chunk)
                 handle.flush()
                 os.fsync(handle.fileno())
+            if not image_signature_ok(tmp, Path(name).suffix.lower()):
+                raise HTTPException(status_code=400, detail="文件内容与扩展名不符：%s" % name)
             target = unique_target(folder, name)
             os.replace(tmp, target)
         except HTTPException:

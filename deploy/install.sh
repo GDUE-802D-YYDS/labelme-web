@@ -63,7 +63,7 @@ log "设置归属与权限"
 chown -R root:root "${APP_DIR}"
 chown -R "${SERVICE_USER}:${SERVICE_USER}" "${APP_DIR}/data" "${APP_DIR}/var"
 chmod 755 "${APP_DIR}"
-chmod 755 "${APP_DIR}/data"
+chmod 750 "${APP_DIR}/data"
 chmod 750 "${APP_DIR}/var"
 
 # ---------------------------------------------------------------- systemd
